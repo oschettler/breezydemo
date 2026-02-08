@@ -368,11 +368,35 @@ void my_display_init(void)
         .disp_gpio_num = -1,
         // Data pins: RGB565 (16 pins) - order depends on board
         .data_gpio_nums = {
+#if defined(BOARD_ESP32_8048S043C)
+            // ESP32-8048S043C needs R,G,B order (opposite of 7" panel)
+            DATA_GPIO_R0, DATA_GPIO_R1, DATA_GPIO_R2, DATA_GPIO_R3, DATA_GPIO_R4,
+            DATA_GPIO_G0, DATA_GPIO_G1, DATA_GPIO_G2, DATA_GPIO_G3, DATA_GPIO_G4, DATA_GPIO_G5,
+            DATA_GPIO_B0, DATA_GPIO_B1, DATA_GPIO_B2, DATA_GPIO_B3, DATA_GPIO_B4
+#else
+            // ESP32-8048S070C uses B,G,R order
             DATA_GPIO_B0, DATA_GPIO_B1, DATA_GPIO_B2, DATA_GPIO_B3, DATA_GPIO_B4,
             DATA_GPIO_G0, DATA_GPIO_G1, DATA_GPIO_G2, DATA_GPIO_G3, DATA_GPIO_G4, DATA_GPIO_G5,
             DATA_GPIO_R0, DATA_GPIO_R1, DATA_GPIO_R2, DATA_GPIO_R3, DATA_GPIO_R4
+#endif
         },
     };
+
+    // DIAGNOSTIC: Log the pin configuration for debugging
+    ESP_LOGI(TAG, "=== RGB Panel Pin Configuration ===");
+    ESP_LOGI(TAG, "Board: %s", BOARD_NAME);
+    ESP_LOGI(TAG, "Red pins:   R0=%d R1=%d R2=%d R3=%d R4=%d",
+             DATA_GPIO_R0, DATA_GPIO_R1, DATA_GPIO_R2, DATA_GPIO_R3, DATA_GPIO_R4);
+    ESP_LOGI(TAG, "Green pins: G0=%d G1=%d G2=%d G3=%d G4=%d G5=%d",
+             DATA_GPIO_G0, DATA_GPIO_G1, DATA_GPIO_G2, DATA_GPIO_G3, DATA_GPIO_G4, DATA_GPIO_G5);
+    ESP_LOGI(TAG, "Blue pins:  B0=%d B1=%d B2=%d B3=%d B4=%d",
+             DATA_GPIO_B0, DATA_GPIO_B1, DATA_GPIO_B2, DATA_GPIO_B3, DATA_GPIO_B4);
+#if defined(BOARD_ESP32_8048S043C)
+    ESP_LOGI(TAG, "Array order: R[0-4], G[0-5], B[0-4] (4.3\" panel)");
+#else
+    ESP_LOGI(TAG, "Array order: B[0-4], G[0-5], R[0-4] (7\" panel)");
+#endif
+    ESP_LOGI(TAG, "===================================");
 
     ESP_ERROR_CHECK(esp_lcd_new_rgb_panel(&panel_config, &panel_handle));
 

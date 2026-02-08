@@ -304,7 +304,14 @@ static int serial_log_vprintf(const char *fmt, va_list args)
     char buf[256];
     int len = vsnprintf(buf, sizeof(buf), fmt, args);
     if (len > 0) {
-        serial_write_bytes(buf, len, pdMS_TO_TICKS(10));
+        // Write with LF->CRLF conversion for proper terminal display
+        for (int i = 0; i < len; i++) {
+            if (buf[i] == '\n') {
+                char cr = '\r';
+                serial_write_bytes(&cr, 1, pdMS_TO_TICKS(10));
+            }
+            serial_write_bytes(&buf[i], 1, pdMS_TO_TICKS(10));
+        }
     }
     return len;
 }
