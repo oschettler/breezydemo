@@ -4,6 +4,8 @@
 * Reads directly from interleaved vterm_cell_t buffer (IRAM).
 * Optimized for 32-bit reads with 2-byte aligned cells.
 * Uses vterm's configurable 16-color palette.
+*
+* Configured for Sunton ESP32-8048S070C (800x480 RGB LCD)
 */
 
 #include "my_display.h"
@@ -11,17 +13,24 @@
 #include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
+#include "driver/ledc.h"
 #include <string.h>
 
 static const char *TAG = "display";
 
-#define SCREEN_WIDTH    1024
-#define SCREEN_HEIGHT   600
+// Sunton ESP32-8048S070C display configuration
+#define SCREEN_WIDTH    800
+#define SCREEN_HEIGHT   480
 #define BOUNCE_HEIGHT_PX 10
 #define FONT_WIDTH      8
 #define FONT_HEIGHT     16
-#define TEXT_COLS       128
-#define TEXT_ROWS       37
+#define TEXT_COLS       100   // 800 / 8
+#define TEXT_ROWS       30    // 480 / 16
+
+// Backlight PWM configuration
+#define BACKLIGHT_GPIO      2
+#define BACKLIGHT_LEDC_CH   LEDC_CHANNEL_0
+#define BACKLIGHT_LEDC_TIMER LEDC_TIMER_0
 
 // Pointer to external buffer (managed by vterm)
 static vterm_cell_t *s_display_buffer = NULL;
@@ -76,6 +85,40 @@ static void precompute_tables(void)
         BYTE_MASKS[i][2] = MASK_LUT[(i >> 2) & 0x03];
         BYTE_MASKS[i][3] = MASK_LUT[i & 0x03];
     }
+}
+
+// Initialize backlight PWM for Sunton ESP32-8048S070C
+static void backlight_init(void)
+{
+    // Configure LEDC timer
+    ledc_timer_config_t timer_conf = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_8_BIT,
+        .timer_num = BACKLIGHT_LEDC_TIMER,
+        .freq_hz = 1000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_conf));
+
+    // Configure LEDC channel
+    ledc_channel_config_t channel_conf = {
+        .gpio_num = BACKLIGHT_GPIO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = BACKLIGHT_LEDC_CH,
+        .timer_sel = BACKLIGHT_LEDC_TIMER,
+        .duty = 255,  // Full brightness (0-255)
+        .hpoint = 0,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&channel_conf));
+
+    ESP_LOGI(TAG, "Backlight initialized on GPIO %d", BACKLIGHT_GPIO);
+}
+
+// Set backlight brightness (0-255)
+void my_display_set_brightness(uint8_t brightness)
+{
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, BACKLIGHT_LEDC_CH, brightness);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, BACKLIGHT_LEDC_CH);
 }
 
 static IRAM_ATTR bool on_bounce_empty(esp_lcd_panel_handle_t panel, void *buf,
@@ -177,12 +220,16 @@ static IRAM_ATTR bool on_bounce_empty(esp_lcd_panel_handle_t panel, void *buf,
 
 void my_display_init(void)
 {
-    ESP_LOGI(TAG, "Initializing RGB LCD (Bounce Buffer Text Mode - Zero Copy)");
+    ESP_LOGI(TAG, "Initializing RGB LCD for Sunton ESP32-8048S070C");
 
     volatile const void *exports[] = { // for ELF binaries
         (void *)my_display_refresh_palette,
+        (void *)my_display_set_brightness,
     };
     (void)exports; // suppress unused warning
+    
+    // Initialize backlight first (so display is visible during init)
+    backlight_init();
     
     precompute_tables();
 
@@ -191,31 +238,38 @@ void my_display_init(void)
     for (int i = 0x20; i < 0x100; i++)
         memcpy(font_ram[i], &terminus16_glyph_bitmap[(i - 0x20) * 16], 16);
 
+    // Sunton ESP32-8048S070C RGB panel configuration
+    // Based on LovyanGFX configuration from Harald Kreuzer
     esp_lcd_rgb_panel_config_t panel_config = {
         .clk_src = LCD_CLK_SRC_DEFAULT,
         .timings = {
-            .pclk_hz = 20 * 1000 * 1000,
+            .pclk_hz = 12 * 1000 * 1000,  // 12MHz pixel clock
             .h_res = SCREEN_WIDTH,
             .v_res = SCREEN_HEIGHT,
-            .hsync_pulse_width = 162,
-            .hsync_back_porch = 152,
-            .hsync_front_porch = 48,
-            .vsync_pulse_width = 45,
-            .vsync_back_porch = 13,
-            .vsync_front_porch = 3,
-            .flags.pclk_active_neg = 1,
+            .hsync_pulse_width = 2,
+            .hsync_back_porch = 43,
+            .hsync_front_porch = 8,
+            .vsync_pulse_width = 2,
+            .vsync_back_porch = 12,
+            .vsync_front_porch = 8,
+            .flags.pclk_active_neg = 0,  // pclk_idle_high = 1
         },
         .data_width = 16,
         .bits_per_pixel = 16,
         .num_fbs = 0,
         .flags.no_fb = 1,
         .bounce_buffer_size_px = SCREEN_WIDTH * BOUNCE_HEIGHT_PX,
-        .hsync_gpio_num = 46,
-        .vsync_gpio_num = 3,
-        .de_gpio_num = 5,
-        .pclk_gpio_num = 7,
+        .hsync_gpio_num = 39,
+        .vsync_gpio_num = 40,
+        .de_gpio_num = 41,
+        .pclk_gpio_num = 42,
         .disp_gpio_num = -1,
-        .data_gpio_nums = {14, 38, 18, 17, 10, 39, 0, 45, 48, 47, 21, 1, 2, 42, 41, 40},
+        // Data pins: B0-B4, G0-G5, R0-R4 (RGB565)
+        .data_gpio_nums = {
+            15, 7, 6, 5, 4,      // B0-B4 (Blue)
+            9, 46, 3, 8, 16, 1,  // G0-G5 (Green)
+            14, 21, 47, 48, 45   // R0-R4 (Red)
+        },
     };
 
     ESP_ERROR_CHECK(esp_lcd_new_rgb_panel(&panel_config, &panel_handle));

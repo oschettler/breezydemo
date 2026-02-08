@@ -137,6 +137,22 @@ static int cmd_setcon(int argc, char **argv)
     return 0;
 }
 
+// Set display backlight brightness (0-255)
+static int cmd_brightness(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: brightness <0-255>\n");
+        printf("  0 = off, 255 = full brightness\n");
+        return 0;
+    }
+    int val = atoi(argv[1]);
+    if (val < 0) val = 0;
+    if (val > 255) val = 255;
+    my_display_set_brightness((uint8_t)val);
+    printf("Brightness set to %d\n", val);
+    return 0;
+}
+
 // Main loop - keeps task alive while DMA renders display
 static void main_loop(void)
 {
@@ -183,8 +199,8 @@ void app_main(void)
 
     breezybox_start_stdio(8192, 5);
 
-    // Register BT commands
-    const esp_console_cmd_t bt_cmds[] = {
+    // Register commands
+    const esp_console_cmd_t cmds[] = {
         { .command = "btscan", .help = "Scan for BT keyboards", .hint = "[-v]", .func = &cmd_btscan },
         { .command = "btconnect", .help = "Connect to found HID", .func = &cmd_btconnect },
         { .command = "btclear", .help = "Clear saved BT devices", .func = &cmd_btclear },
@@ -193,9 +209,10 @@ void app_main(void)
         { .command = "keytest", .help = "Keys test", .func = &cmd_keytest },
         { .command = "colortest", .help = "ANSI colors test", .func = &cmd_colortest },
         { .command = "setcon", .help = "Set console output", .hint = "<lcd|usb|both>", .func = &cmd_setcon },
+        { .command = "brightness", .help = "Set backlight", .hint = "<0-255>", .func = &cmd_brightness },
     };
-    for (int i = 0; i < sizeof(bt_cmds)/sizeof(bt_cmds[0]); i++) {
-        esp_console_cmd_register(&bt_cmds[i]);
+    for (int i = 0; i < sizeof(cmds)/sizeof(cmds[0]); i++) {
+        esp_console_cmd_register(&cmds[i]);
     }
 
     // 4. Keep main task alive (display renders via DMA callbacks)

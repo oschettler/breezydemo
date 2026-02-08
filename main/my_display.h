@@ -2,8 +2,9 @@
 #include <stdint.h>
 #include "vterm.h"
 
-#define DISPLAY_COLS 128
-#define DISPLAY_ROWS 37
+// Sunton ESP32-8048S070C display dimensions (800x480 @ 8x16 font)
+#define DISPLAY_COLS 100
+#define DISPLAY_ROWS 30
 
 void my_display_init(void);
 void my_display_set_buffer(vterm_cell_t *cells);
@@ -14,3 +15,6 @@ void my_display_refresh_palette(void);
 // Cursor support - set position for blinking underscore cursor
 // Pass col=-1 or row=-1 to hide cursor
 void my_display_set_cursor(int col, int row);
+
+// Backlight brightness control (0-255)
+void my_display_set_brightness(uint8_t brightness);
