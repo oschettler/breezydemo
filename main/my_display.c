@@ -5,7 +5,12 @@
 * Optimized for 32-bit reads with 2-byte aligned cells.
 * Uses vterm's configurable 16-color palette.
 *
-* Configured for Sunton ESP32-8048S070C (800x480 RGB LCD)
+* Supports multiple Sunton ESP32-S3 display boards:
+*   - ESP32-8048S070C (7-inch, default)
+*   - ESP32-8048S043C (4.3-inch)
+*
+* Select board by defining BOARD_ESP32_8048S043C before including this file,
+* or via CMake: idf.py -D BOARD_ESP32_8048S043C=1 build
 */
 
 #include "my_display.h"
@@ -18,7 +23,100 @@
 
 static const char *TAG = "display";
 
-// Sunton ESP32-8048S070C display configuration
+// ============================================================================
+// Board-specific configuration
+// ============================================================================
+
+#if defined(BOARD_ESP32_8048S043C)
+// ----------------------------------------------------------------------------
+// ESP32-8048S043C (4.3-inch display)
+// Based on: https://github.com/rzeldent/platformio-espressif32-sunton
+// ----------------------------------------------------------------------------
+#define BOARD_NAME          "ESP32-8048S043C"
+#define PCLK_HZ             (12500000)  // 12.5 MHz
+
+// Control pins
+#define HSYNC_GPIO          39
+#define VSYNC_GPIO          41
+#define DE_GPIO             40
+#define PCLK_GPIO           42
+
+// Timing parameters (from platformio-espressif32-sunton)
+#define HSYNC_PULSE_WIDTH   4
+#define HSYNC_BACK_PORCH    8
+#define HSYNC_FRONT_PORCH   8
+#define VSYNC_PULSE_WIDTH   4
+#define VSYNC_BACK_PORCH    8
+#define VSYNC_FRONT_PORCH   8
+#define PCLK_ACTIVE_NEG     1   // ST7262 panel needs active-low pixel clock
+#define PCLK_IDLE_HIGH      0
+#define HSYNC_IDLE_LOW      0
+#define VSYNC_IDLE_LOW      0
+
+// Data pins: R0-R4, G0-G5, B0-B4 (RGB565 - 16 pins)
+#define DATA_GPIO_R0        8
+#define DATA_GPIO_R1        3
+#define DATA_GPIO_R2        46
+#define DATA_GPIO_R3        9
+#define DATA_GPIO_R4        1
+#define DATA_GPIO_G0        5
+#define DATA_GPIO_G1        6
+#define DATA_GPIO_G2        7
+#define DATA_GPIO_G3        15
+#define DATA_GPIO_G4        16
+#define DATA_GPIO_G5        4
+#define DATA_GPIO_B0        45
+#define DATA_GPIO_B1        48
+#define DATA_GPIO_B2        47
+#define DATA_GPIO_B3        21
+#define DATA_GPIO_B4        14
+
+#else
+// ----------------------------------------------------------------------------
+// ESP32-8048S070C (7-inch display) - DEFAULT
+// Based on: https://www.haraldkreuzer.net/aktuelles/erste-schritte-mit-dem-sunton-esp32-s3-7-zoll-display-lovyangfx-und-lvgl
+// ----------------------------------------------------------------------------
+#define BOARD_NAME          "ESP32-8048S070C"
+#define PCLK_HZ             (12000000)  // 12 MHz
+
+// Control pins
+#define HSYNC_GPIO          39
+#define VSYNC_GPIO          40
+#define DE_GPIO             41
+#define PCLK_GPIO           42
+
+// Timing parameters
+#define HSYNC_PULSE_WIDTH   2
+#define HSYNC_BACK_PORCH    43
+#define HSYNC_FRONT_PORCH   8
+#define VSYNC_PULSE_WIDTH   2
+#define VSYNC_BACK_PORCH    12
+#define VSYNC_FRONT_PORCH   8
+#define PCLK_ACTIVE_NEG     0
+
+// Data pins: B0-B4, G0-G5, R0-R4 (RGB565 - 16 pins)
+#define DATA_GPIO_B0        15
+#define DATA_GPIO_B1        7
+#define DATA_GPIO_B2        6
+#define DATA_GPIO_B3        5
+#define DATA_GPIO_B4        4
+#define DATA_GPIO_G0        9
+#define DATA_GPIO_G1        46
+#define DATA_GPIO_G2        3
+#define DATA_GPIO_G3        8
+#define DATA_GPIO_G4        16
+#define DATA_GPIO_G5        1
+#define DATA_GPIO_R0        14
+#define DATA_GPIO_R1        21
+#define DATA_GPIO_R2        47
+#define DATA_GPIO_R3        48
+#define DATA_GPIO_R4        45
+
+#endif // Board selection
+
+// ============================================================================
+// Common display configuration (same for all 800x480 boards)
+// ============================================================================
 #define SCREEN_WIDTH    800
 #define SCREEN_HEIGHT   480
 #define BOUNCE_HEIGHT_PX 10
@@ -27,7 +125,7 @@ static const char *TAG = "display";
 #define TEXT_COLS       100   // 800 / 8
 #define TEXT_ROWS       30    // 480 / 16
 
-// Backlight PWM configuration
+// Backlight PWM configuration (same for all boards)
 #define BACKLIGHT_GPIO      2
 #define BACKLIGHT_LEDC_CH   LEDC_CHANNEL_0
 #define BACKLIGHT_LEDC_TIMER LEDC_TIMER_0
@@ -220,7 +318,7 @@ static IRAM_ATTR bool on_bounce_empty(esp_lcd_panel_handle_t panel, void *buf,
 
 void my_display_init(void)
 {
-    ESP_LOGI(TAG, "Initializing RGB LCD for Sunton ESP32-8048S070C");
+    ESP_LOGI(TAG, "Initializing RGB LCD for %s", BOARD_NAME);
 
     volatile const void *exports[] = { // for ELF binaries
         (void *)my_display_refresh_palette,
@@ -238,37 +336,41 @@ void my_display_init(void)
     for (int i = 0x20; i < 0x100; i++)
         memcpy(font_ram[i], &terminus16_glyph_bitmap[(i - 0x20) * 16], 16);
 
-    // Sunton ESP32-8048S070C RGB panel configuration
-    // Based on LovyanGFX configuration from Harald Kreuzer
+    // RGB panel configuration (board-specific via defines)
     esp_lcd_rgb_panel_config_t panel_config = {
         .clk_src = LCD_CLK_SRC_DEFAULT,
         .timings = {
-            .pclk_hz = 12 * 1000 * 1000,  // 12MHz pixel clock
+            .pclk_hz = PCLK_HZ,
             .h_res = SCREEN_WIDTH,
             .v_res = SCREEN_HEIGHT,
-            .hsync_pulse_width = 2,
-            .hsync_back_porch = 43,
-            .hsync_front_porch = 8,
-            .vsync_pulse_width = 2,
-            .vsync_back_porch = 12,
-            .vsync_front_porch = 8,
-            .flags.pclk_active_neg = 0,  // pclk_idle_high = 1
+            .hsync_pulse_width = HSYNC_PULSE_WIDTH,
+            .hsync_back_porch = HSYNC_BACK_PORCH,
+            .hsync_front_porch = HSYNC_FRONT_PORCH,
+            .vsync_pulse_width = VSYNC_PULSE_WIDTH,
+            .vsync_back_porch = VSYNC_BACK_PORCH,
+            .vsync_front_porch = VSYNC_FRONT_PORCH,
+            .flags.pclk_active_neg = PCLK_ACTIVE_NEG,
+#if defined(BOARD_ESP32_8048S043C)
+            .flags.pclk_idle_high = PCLK_IDLE_HIGH,
+            .flags.hsync_idle_low = HSYNC_IDLE_LOW,
+            .flags.vsync_idle_low = VSYNC_IDLE_LOW,
+#endif
         },
         .data_width = 16,
         .bits_per_pixel = 16,
         .num_fbs = 0,
         .flags.no_fb = 1,
         .bounce_buffer_size_px = SCREEN_WIDTH * BOUNCE_HEIGHT_PX,
-        .hsync_gpio_num = 39,
-        .vsync_gpio_num = 40,
-        .de_gpio_num = 41,
-        .pclk_gpio_num = 42,
+        .hsync_gpio_num = HSYNC_GPIO,
+        .vsync_gpio_num = VSYNC_GPIO,
+        .de_gpio_num = DE_GPIO,
+        .pclk_gpio_num = PCLK_GPIO,
         .disp_gpio_num = -1,
-        // Data pins: B0-B4, G0-G5, R0-R4 (RGB565)
+        // Data pins: RGB565 (16 pins) - order depends on board
         .data_gpio_nums = {
-            15, 7, 6, 5, 4,      // B0-B4 (Blue)
-            9, 46, 3, 8, 16, 1,  // G0-G5 (Green)
-            14, 21, 47, 48, 45   // R0-R4 (Red)
+            DATA_GPIO_B0, DATA_GPIO_B1, DATA_GPIO_B2, DATA_GPIO_B3, DATA_GPIO_B4,
+            DATA_GPIO_G0, DATA_GPIO_G1, DATA_GPIO_G2, DATA_GPIO_G3, DATA_GPIO_G4, DATA_GPIO_G5,
+            DATA_GPIO_R0, DATA_GPIO_R1, DATA_GPIO_R2, DATA_GPIO_R3, DATA_GPIO_R4
         },
     };
 

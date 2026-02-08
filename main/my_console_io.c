@@ -1,8 +1,12 @@
 /*
  * my_console_io.c - Custom VFS console with VTerm integration
- * 
+ *
  * Redirects stdin/stdout to virtual terminals, supporting multiple
  * VTs with hotkey switching (F1-F4, Ctrl+F1-F4).
+ *
+ * Supports multiple boards:
+ *   - ESP32-8048S070C: Uses native USB Serial JTAG
+ *   - ESP32-8048S043C: Uses UART0 connected to CH340 USB-to-Serial chip
  */
 
 #include "my_console_io.h"
@@ -11,7 +15,6 @@
 #include "esp_vfs.h"
 #include "esp_vfs_dev.h"
 #include "esp_log.h"
-#include "driver/usb_serial_jtag.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
@@ -21,6 +24,22 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+// Board-specific serial interface
+#if defined(BOARD_ESP32_8048S043C)
+// ESP32-8048S043C uses CH340 USB-to-Serial chip connected to UART0
+#include "driver/uart.h"
+#define SERIAL_UART_NUM UART_NUM_0
+
+// Try without CRLF conversion - modern terminals should handle LF-only
+#define serial_write_bytes(data, len, timeout) uart_write_bytes(SERIAL_UART_NUM, data, len)
+#define serial_read_bytes(data, len, timeout)  uart_read_bytes(SERIAL_UART_NUM, data, len, timeout)
+#else
+// ESP32-8048S070C uses native USB Serial JTAG
+#include "driver/usb_serial_jtag.h"
+#define serial_write_bytes(data, len, timeout) usb_serial_jtag_write_bytes(data, len, timeout)
+#define serial_read_bytes(data, len, timeout)  usb_serial_jtag_read_bytes(data, len, timeout)
+#endif
 
 #define CONSOLE_DEV_PATH "/dev/breezy"
 
@@ -88,7 +107,16 @@ static ssize_t my_console_write(int fd, const void *data, size_t size)
     // Write to LCD (via VTerm) if enabled
     if (s_output_mode == CONSOLE_OUT_BOTH || s_output_mode == CONSOLE_OUT_LCD) {
         int active = vterm_get_active();
-        vterm_write(active, str, size);
+        
+        // Write to vterm with LF->CRLF conversion
+        // Send CR and LF together for proper handling
+        for (size_t i = 0; i < size; i++) {
+            if (str[i] == '\n') {
+                vterm_write(active, "\r\n", 2);
+            } else {
+                vterm_write(active, &str[i], 1);
+            }
+        }
 
         // Sync cursor position for display
         int col, row, visible;
@@ -96,26 +124,42 @@ static ssize_t my_console_write(int fd, const void *data, size_t size)
         my_display_set_cursor(visible ? col : -1, row);
     }
 
-    // Write to USB Serial if enabled and USB is connected
+    // Write to Serial if enabled and connected
     if ((s_output_mode == CONSOLE_OUT_BOTH || s_output_mode == CONSOLE_OUT_USB) && s_usb_connected) {
         // Skip device status queries to avoid duplicate responses from remote terminal
         if (!is_terminal_probe(str, size)) {
-            // Use a short timeout (1ms) to detect disconnection quickly
-            int written = usb_serial_jtag_write_bytes(data, size, pdMS_TO_TICKS(1));
-
-            if (written < (int)size) {
-                // Write failed or incomplete - USB might be disconnected
-                s_usb_fail_count++;
-                if (s_usb_fail_count >= USB_FAIL_THRESHOLD && s_output_mode == CONSOLE_OUT_BOTH) {
-                    // Auto-switch to LCD-only mode
-                    s_usb_connected = 0;
-                    // Note: We don't change s_output_mode so user can manually switch back
+            // Serial terminals expect CRLF for newlines
+            // Write with LF->CRLF conversion
+            int total_written = 0;
+            for (size_t i = 0; i < size; i++) {
+                if (str[i] == '\n') {
+                    // Send CR before LF
+                    char cr = '\r';
+                    int w = serial_write_bytes(&cr, 1, pdMS_TO_TICKS(1));
+                    if (w < 1) {
+                        s_usb_fail_count++;
+                        if (s_usb_fail_count >= USB_FAIL_THRESHOLD && s_output_mode == CONSOLE_OUT_BOTH) {
+                            s_usb_connected = 0;
+                        }
+                        break;
+                    }
+                    total_written += w;
                 }
-            } else {
-                // Write succeeded - USB is connected
+                int w = serial_write_bytes(&str[i], 1, pdMS_TO_TICKS(1));
+                if (w < 1) {
+                    s_usb_fail_count++;
+                    if (s_usb_fail_count >= USB_FAIL_THRESHOLD && s_output_mode == CONSOLE_OUT_BOTH) {
+                        s_usb_connected = 0;
+                    }
+                    break;
+                }
+                total_written += w;
+            }
+            
+            if (total_written > 0) {
                 s_usb_fail_count = 0;
                 if (!s_usb_connected) {
-                    s_usb_connected = 1;  // USB reconnected
+                    s_usb_connected = 1;
                 }
             }
         }
@@ -132,9 +176,9 @@ static ssize_t my_console_read(int fd, void *data, size_t size)
     int nonblock = (s_fd_flags[idx] & O_NONBLOCK);
 
     while (count < size) {
-        // Drain USB bytes into vterm input queue
+        // Drain serial bytes into vterm input queue
         char c;
-        while (usb_serial_jtag_read_bytes(&c, 1, 0) > 0) {
+        while (serial_read_bytes(&c, 1, 0) > 0) {
             // Convert CR to LF - terminals send \r, linenoise expects \n
             if (c == '\r') c = '\n';
             vterm_input_feed(c);
@@ -246,7 +290,7 @@ static void on_vt_switch(int new_vt)
 {
     char msg[32];
     snprintf(msg, sizeof(msg), "\r\n[Switched to VT%d]\r\n", new_vt);
-    usb_serial_jtag_write_bytes(msg, strlen(msg), pdMS_TO_TICKS(10));
+    serial_write_bytes(msg, strlen(msg), pdMS_TO_TICKS(10));
 
     // Sync cursor for new VT
     int col, row, visible;
@@ -254,24 +298,29 @@ static void on_vt_switch(int new_vt)
     my_display_set_cursor(visible ? col : -1, row);
 }
 
-// Custom log handler - always writes to USB, bypassing console VFS
-static int usb_log_vprintf(const char *fmt, va_list args)
+// Custom log handler - always writes to serial, bypassing console VFS
+static int serial_log_vprintf(const char *fmt, va_list args)
 {
     char buf[256];
     int len = vsnprintf(buf, sizeof(buf), fmt, args);
     if (len > 0) {
-        usb_serial_jtag_write_bytes(buf, len, pdMS_TO_TICKS(10));
+        serial_write_bytes(buf, len, pdMS_TO_TICKS(10));
     }
     return len;
 }
 
-// Probe USB connectivity by attempting a small write
-static void probe_usb_connection(void)
+// Probe serial connectivity by attempting a small write
+static void probe_serial_connection(void)
 {
-    // Try to write a single byte with very short timeout
+#if defined(BOARD_ESP32_8048S043C)
+    // UART is always "connected" - CH340 chip handles USB
+    s_usb_connected = 1;
+    s_usb_fail_count = 0;
+#else
+    // USB Serial JTAG: Try to write a single byte with very short timeout
     // If it fails, USB is likely not connected
     char probe = '\0';  // Null byte won't affect anything
-    int written = usb_serial_jtag_write_bytes(&probe, 1, pdMS_TO_TICKS(5));
+    int written = serial_write_bytes(&probe, 1, pdMS_TO_TICKS(5));
 
     if (written <= 0) {
         s_usb_connected = 0;
@@ -280,6 +329,7 @@ static void probe_usb_connection(void)
         s_usb_connected = 1;
         s_usb_fail_count = 0;
     }
+#endif
 }
 
 esp_err_t my_console_init(void)
@@ -346,11 +396,11 @@ esp_err_t my_console_init(void)
     setvbuf(stdin, NULL, _IONBF, 0);
     setvbuf(stdout, NULL, _IONBF, 0);
 
-    // Redirect ESP_LOG to always use USB (bypasses stdout redirection)
-    esp_log_set_vprintf(usb_log_vprintf);
+    // Redirect ESP_LOG to always use serial (bypasses stdout redirection)
+    esp_log_set_vprintf(serial_log_vprintf);
 
-    // Probe USB connectivity - if disconnected, we'll auto-skip USB writes
-    probe_usb_connection();
+    // Probe serial connectivity - if disconnected, we'll auto-skip serial writes
+    probe_serial_connection();
 
     return ESP_OK;
 }

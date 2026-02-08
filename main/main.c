@@ -1,8 +1,6 @@
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "driver/usb_serial_jtag.h"
-#include "driver/usb_serial_jtag_vfs.h"
 #include "esp_log.h"
 #include "esp_console.h"
 #include "nvs_flash.h"
@@ -13,6 +11,21 @@
 #include "my_console_io.h"
 #include "bt_keyboard.h"
 #include "vterm.h"
+
+// Board-specific serial interface includes
+#if defined(BOARD_ESP32_8048S043C)
+// ESP32-8048S043C uses CH340 USB-to-Serial chip connected to UART0
+#include "driver/uart.h"
+#include "driver/uart_vfs.h"
+#define SERIAL_UART_NUM UART_NUM_0
+#define SERIAL_TX_PIN   43
+#define SERIAL_RX_PIN   44
+#define SERIAL_BAUD     115200
+#else
+// ESP32-8048S070C uses native USB Serial JTAG
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#endif
 
 static const char *TAG = "main";
 
@@ -165,12 +178,32 @@ static void main_loop(void)
 
 void app_main(void)
 {
+    // Initialize board-specific serial interface
+#if defined(BOARD_ESP32_8048S043C)
+    // ESP32-8048S043C: Use UART0 connected to CH340 USB-to-Serial chip
+    uart_config_t uart_config = {
+        .baud_rate = SERIAL_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_driver_install(SERIAL_UART_NUM, 256, 256, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(SERIAL_UART_NUM, &uart_config));
+    ESP_ERROR_CHECK(uart_set_pin(SERIAL_UART_NUM, SERIAL_TX_PIN, SERIAL_RX_PIN,
+                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    // Use UART for VFS (stdin/stdout)
+    uart_vfs_dev_use_driver(SERIAL_UART_NUM);
+#else
+    // ESP32-8048S070C: Use native USB Serial JTAG
     usb_serial_jtag_driver_config_t usb_config = {
         .tx_buffer_size = 256,
         .rx_buffer_size = 256,
     };
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_config));
     usb_serial_jtag_vfs_use_driver();
+#endif
 
     printf("\n--- Boot sequence complete. Starting ESP32-DOS ---\n");
 
