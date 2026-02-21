@@ -51,6 +51,7 @@ static int s_next_local_fd = 0;
 
 // Console output routing mode
 static console_output_mode_t s_output_mode = CONSOLE_OUT_BOTH;
+static console_output_mode_t s_saved_output_mode = CONSOLE_OUT_BOTH;
 
 // USB connectivity state
 static int s_usb_connected = 1;  // Assume connected until proven otherwise
@@ -103,6 +104,14 @@ static int is_terminal_probe(const char *data, size_t size)
 static ssize_t my_console_write(int fd, const void *data, size_t size)
 {
     const char *str = (const char *)data;
+
+    // In graphics mode, skip vterm entirely - output goes to serial only
+    if (s_output_mode == CONSOLE_OUT_GFX) {
+        if (s_usb_connected) {
+            serial_write_bytes(data, size, pdMS_TO_TICKS(1));
+        }
+        return size;
+    }
 
     // Write to LCD (via VTerm) if enabled
     if (s_output_mode == CONSOLE_OUT_BOTH || s_output_mode == CONSOLE_OUT_LCD) {
@@ -344,6 +353,23 @@ static void probe_serial_connection(void)
 #endif
 }
 
+// --- Display component callbacks ---
+// These bridge the display component back to vterm + console I/O
+static void my_console_enter_graphics_mode_internal(void)
+{
+    s_saved_output_mode = s_output_mode;
+    s_output_mode = CONSOLE_OUT_GFX;
+}
+
+static void my_console_exit_graphics_mode_internal(void)
+{
+    s_output_mode = s_saved_output_mode;
+
+    int col, row, visible;
+    vterm_get_cursor(vterm_get_active(), &col, &row, &visible);
+    my_display_set_cursor(visible ? col : -1, row);
+}
+
 esp_err_t my_console_init(void)
 {
     // Initialize vterm system
@@ -437,4 +463,14 @@ void my_console_usb_reconnect(void)
     // Reset USB detection state - next write will re-probe
     s_usb_connected = 1;
     s_usb_fail_count = 0;
+}
+
+void my_console_enter_graphics_mode(void)
+{
+    my_console_enter_graphics_mode_internal();
+}
+
+void my_console_exit_graphics_mode(void)
+{
+    my_console_exit_graphics_mode_internal();
 }

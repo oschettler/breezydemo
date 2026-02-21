@@ -5,6 +5,9 @@ IDF_PATH ?= $(HOME)/esp/esp-idf
 SHELL    := /bin/bash
 PORT     ?= /dev/ttyUSB0
 
+# Board selection: ESP32-8048S043C (4.3-inch display)
+export BOARD_ESP32_8048S043C := 1
+
 # Source ESP-IDF environment before every idf.py invocation
 IDF := . $(IDF_PATH)/export.sh 2>/dev/null &&
 
