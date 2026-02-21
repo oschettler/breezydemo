@@ -1,5 +1,5 @@
 /*
-* my_display.c - Tuned Text Renderer (Double-Buffered)
+* my_display.c - Tuned Text Renderer (Double-Buffered) with Graphics Mode
 *
 * Uses a render snapshot buffer to prevent tearing.
 * The vterm writes to its live IRAM buffer; after each write() call,
@@ -9,6 +9,9 @@
 *
 * Optimized for 32-bit reads with 2-byte aligned cells.
 * Uses vterm's configurable 16-color palette.
+*
+* Graphics mode: VGA 320x200 @ 8bpp with 256-color palette,
+* upscaled 2x to 640x400 and centered on the 800x480 panel.
 *
 * Supports multiple Sunton ESP32-S3 display boards:
 *   - ESP32-8048S070C (7-inch, default)
@@ -23,8 +26,11 @@
 #include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
+#include "esp_memory_utils.h"
 #include "driver/ledc.h"
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include <string.h>
 
 static const char *TAG = "display";
@@ -131,6 +137,21 @@ static const char *TAG = "display";
 #define TEXT_COLS       100   // 800 / 8
 #define TEXT_ROWS       30    // 480 / 16
 
+// Graphics mode constants - VGA 13h (320x200)
+#define GFX_VGA_WIDTH   320
+#define GFX_VGA_HEIGHT  200
+#define GFX_VGA_SIZE    (GFX_VGA_WIDTH * GFX_VGA_HEIGHT)  // 64000 bytes
+#define GFX_VGA_SCALE   2      // 2x upscale: 320*2=640, 200*2=400
+#define GFX_VGA_MARGIN_X 80    // (800 - 640) / 2 = 80 pixels black margin each side
+#define GFX_VGA_MARGIN_Y 40    // (480 - 400) / 2 = 40 pixels black margin top/bottom
+
+// Current mode dimensions (set during mode switch)
+static int s_gfx_width = 0;
+static int s_gfx_height = 0;
+static int s_gfx_scale = 0;
+static int s_gfx_margin_x = 0;
+static int s_gfx_margin_y = 0;
+
 // Backlight PWM configuration (same for all boards)
 #define BACKLIGHT_GPIO      2
 #define BACKLIGHT_LEDC_CH   LEDC_CHANNEL_0
@@ -144,6 +165,14 @@ static vterm_cell_t *s_display_buffer = NULL;
 static vterm_cell_t *s_render_buffer = NULL;
 
 static esp_lcd_panel_handle_t panel_handle = NULL;
+
+// Screen mode state
+static my_screen_mode_t s_screen_mode = MY_SM_TEXT;
+static uint8_t *s_graphics_framebuffer = NULL;
+
+// VSYNC synchronization
+static SemaphoreHandle_t s_vsync_sem = NULL;
+static volatile bool s_waiting_for_vsync = false;
 
 // Cursor state (volatile for IRAM callback access)
 static volatile int s_cursor_col = -1;  // -1 = hidden
@@ -159,8 +188,120 @@ static const uint32_t MASK_LUT[4] = { 0x00000000, 0xFFFF0000, 0x0000FFFF, 0xFFFF
 // ATTR_LUT[attr][0] = bg32, ATTR_LUT[attr][1] = xor32
 static uint32_t ATTR_LUT[256][2];
 
+// VGA 256-color palette (RGB565)
+static uint16_t s_vga_palette[256];
+
 // External font data
 extern const uint8_t terminus16_glyph_bitmap[];
+
+// Callbacks for console integration (optional)
+static const my_display_callbacks_t *s_callbacks = NULL;
+
+// Standard 16 CGA colors (RGB565)
+static const uint16_t s_cga_colors[16] = {
+    0x0000, // 0: Black
+    0x0015, // 1: Blue
+    0x0540, // 2: Green
+    0x0555, // 3: Cyan
+    0xA800, // 4: Red
+    0xA815, // 5: Magenta
+    0xA520, // 6: Brown (dark yellow)
+    0xAD55, // 7: Light Gray
+    0x52AA, // 8: Dark Gray
+    0x52BF, // 9: Light Blue
+    0x57EA, // 10: Light Green
+    0x57FF, // 11: Light Cyan
+    0xFAAA, // 12: Light Red
+    0xFABF, // 13: Light Magenta
+    0xFFE0, // 14: Yellow
+    0xFFFF, // 15: White
+};
+
+static void init_vga_palette(void)
+{
+    // Copy CGA colors to first 16 entries
+    memcpy(s_vga_palette, s_cga_colors, sizeof(s_cga_colors));
+
+    // Generate 6x6x6 color cube for indices 16-231
+    int idx = 16;
+    for (int r = 0; r < 6; r++) {
+        for (int g = 0; g < 6; g++) {
+            for (int b = 0; b < 6; b++) {
+                uint16_t r5 = (r * 51 * 31) / 255;
+                uint16_t g6 = (g * 51 * 63) / 255;
+                uint16_t b5 = (b * 51 * 31) / 255;
+                s_vga_palette[idx++] = (r5 << 11) | (g6 << 5) | b5;
+            }
+        }
+    }
+
+    // Generate 24-step grayscale for indices 232-255
+    for (int i = 0; i < 24; i++) {
+        int gray = 8 + i * 10;
+        uint16_t g5 = (gray * 31) / 255;
+        uint16_t g6 = (gray * 63) / 255;
+        s_vga_palette[232 + i] = (g5 << 11) | (g6 << 5) | g5;
+    }
+}
+
+static int allocate_graphics_framebuffer(my_screen_mode_t mode)
+{
+    if (s_graphics_framebuffer != NULL) {
+        return 0;  // Already allocated
+    }
+
+    int fb_size;
+    if (mode == MY_SM_VGA13H) {
+        fb_size = GFX_VGA_SIZE;
+        s_gfx_width = GFX_VGA_WIDTH;
+        s_gfx_height = GFX_VGA_HEIGHT;
+        s_gfx_scale = GFX_VGA_SCALE;
+        s_gfx_margin_x = GFX_VGA_MARGIN_X;
+        s_gfx_margin_y = GFX_VGA_MARGIN_Y;
+    } else {
+        ESP_LOGE(TAG, "Unknown graphics mode for allocation: %d", mode);
+        return -1;
+    }
+
+    // Try internal RAM first (faster for DMA)
+    s_graphics_framebuffer = heap_caps_malloc(fb_size,
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+#ifdef CONFIG_SPIRAM
+    if (!s_graphics_framebuffer) {
+        ESP_LOGW(TAG, "Internal RAM tight, using PSRAM for framebuffer");
+        s_graphics_framebuffer = heap_caps_malloc(fb_size, MALLOC_CAP_SPIRAM);
+    }
+#endif
+
+    if (!s_graphics_framebuffer) {
+        ESP_LOGE(TAG, "Failed to allocate graphics framebuffer (%d bytes)", fb_size);
+        return -1;
+    }
+
+    if (esp_ptr_internal(s_graphics_framebuffer)) {
+        ESP_LOGI(TAG, "Framebuffer in INTERNAL RAM at %p (%d bytes)", s_graphics_framebuffer, fb_size);
+    } else if (esp_ptr_external_ram(s_graphics_framebuffer)) {
+        ESP_LOGW(TAG, "Framebuffer in PSRAM at %p (%d bytes)", s_graphics_framebuffer, fb_size);
+    }
+
+    memset(s_graphics_framebuffer, 0, fb_size);
+    return 0;
+}
+
+static void free_graphics_framebuffer(void)
+{
+    if (s_graphics_framebuffer) {
+        heap_caps_free(s_graphics_framebuffer);
+        s_graphics_framebuffer = NULL;
+        s_gfx_width = 0;
+        s_gfx_height = 0;
+        s_gfx_scale = 0;
+        s_gfx_margin_x = 0;
+        s_gfx_margin_y = 0;
+        ESP_LOGI(TAG, "Freed graphics framebuffer");
+    }
+}
 
 static void rebuild_attr_lut(void)
 {
@@ -195,7 +336,7 @@ static void precompute_tables(void)
     }
 }
 
-// Initialize backlight PWM for Sunton ESP32-8048S070C
+// Initialize backlight PWM for Sunton boards
 static void backlight_init(void)
 {
     // Configure LEDC timer
@@ -232,19 +373,57 @@ void my_display_set_brightness(uint8_t brightness)
 static IRAM_ATTR bool on_bounce_empty(esp_lcd_panel_handle_t panel, void *buf,
                                     int pos_px, int len_bytes, void *user_ctx)
 {
-    // Clear to black - also serves as fallback if vterm isn't ready yet
+    // Clear to black - also serves as fallback if nothing is ready
     memset(buf, 0, len_bytes);
-
-    // Read from the render snapshot buffer (not the live vterm buffer)
-    // This prevents tearing when vterm is being updated mid-frame
-    if (!s_render_buffer) return false;
 
     int y_start = pos_px / SCREEN_WIDTH;
     int num_lines = (len_bytes / 2) / SCREEN_WIDTH;
-    const vterm_cell_t *src_buf = s_render_buffer;
 
     // Frame counter for cursor blink (increment at start of each frame)
     if (y_start == 0) s_frame_count++;
+
+    // === GRAPHICS MODE (MY_SM_VGA13H) ===
+    if (s_screen_mode == MY_SM_VGA13H && s_graphics_framebuffer) {
+        uint16_t *dest_base = (uint16_t *)buf;
+        int gfx_width = s_gfx_width;
+        int gfx_height = s_gfx_height;
+        int gfx_scale = s_gfx_scale;
+        int gfx_margin_x = s_gfx_margin_x;
+        int gfx_margin_y = s_gfx_margin_y;
+
+        for (int line = 0; line < num_lines; line++) {
+            int lcd_y = y_start + line;
+
+            // Skip top/bottom margins
+            if (lcd_y < gfx_margin_y || lcd_y >= gfx_margin_y + gfx_height * gfx_scale)
+                continue;
+
+            // Map LCD Y to source framebuffer Y (subtract margin, divide by scale)
+            int src_y = (lcd_y - gfx_margin_y) / gfx_scale;
+            if (src_y >= gfx_height) continue;
+
+            uint16_t *dest = dest_base + (line * SCREEN_WIDTH);
+            const uint8_t *src_row = &s_graphics_framebuffer[src_y * gfx_width];
+
+            // Skip left margin (black from memset)
+            dest += gfx_margin_x;
+
+            // 2x horizontal scaling for VGA13H on 800x480 (320*2=640)
+            for (int x = 0; x < gfx_width; x++) {
+                uint16_t color = s_vga_palette[src_row[x]];
+                *dest++ = color;
+                *dest++ = color;
+            }
+            // Right margin already black from memset
+        }
+        return false;
+    }
+
+    // === TEXT MODE (MY_SM_TEXT) ===
+    // Read from the render snapshot buffer (not the live vterm buffer)
+    if (!s_render_buffer) return false;
+
+    const vterm_cell_t *src_buf = s_render_buffer;
 
     // Cursor state: check once per callback
     int cursor_col = s_cursor_col;
@@ -268,7 +447,6 @@ static IRAM_ATTR bool on_bounce_empty(esp_lcd_panel_handle_t panel, void *buf,
         const vterm_cell_t *cell_row_ptr = &src_buf[text_row * TEXT_COLS];
 
         // Process 2 cells at a time using 32-bit aligned reads
-        // With 2-byte cells, reading 4 bytes gives us 2 cells
         const uint32_t *cell_pairs = (const uint32_t *)cell_row_ptr;
 
         for (int pair = 0; pair < TEXT_COLS / 2; pair++) {
@@ -328,6 +506,18 @@ static IRAM_ATTR bool on_bounce_empty(esp_lcd_panel_handle_t panel, void *buf,
     return false;
 }
 
+static IRAM_ATTR bool on_vsync(esp_lcd_panel_handle_t panel,
+                                const esp_lcd_rgb_panel_event_data_t *edata,
+                                void *user_ctx)
+{
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    if (s_waiting_for_vsync && s_vsync_sem) {
+        xSemaphoreGiveFromISR(s_vsync_sem, &xHigherPriorityTaskWoken);
+        s_waiting_for_vsync = false;
+    }
+    return xHigherPriorityTaskWoken;
+}
+
 void my_display_init(void)
 {
     ESP_LOGI(TAG, "Initializing RGB LCD for %s", BOARD_NAME);
@@ -335,6 +525,21 @@ void my_display_init(void)
     volatile const void *exports[] = { // for ELF binaries
         (void *)my_display_refresh_palette,
         (void *)my_display_set_brightness,
+        (void *)my_display_set_mode,
+        (void *)my_display_get_mode,
+        (void *)my_display_get_framebuffer,
+        (void *)my_display_get_fb_width,
+        (void *)my_display_get_fb_height,
+        (void *)my_display_set_vga_palette,
+        (void *)my_display_set_vga_palette_entry,
+        (void *)my_display_get_vga_palette_entry,
+        (void *)my_display_wait_vsync,
+        (void *)my_gfx_clear,
+        (void *)my_gfx_pixel,
+        (void *)my_gfx_hline,
+        (void *)my_gfx_vline,
+        (void *)my_gfx_rect,
+        (void *)my_gfx_rectfill,
     };
     (void)exports; // suppress unused warning
 
@@ -358,12 +563,17 @@ void my_display_init(void)
     // Initialize backlight first (so display is visible during init)
     backlight_init();
     
+    // Initialize VGA palette and precompute tables
+    init_vga_palette();
     precompute_tables();
 
     // Load font to RAM
     memset(font_ram, 0, sizeof(font_ram));
     for (int i = 0x20; i < 0x100; i++)
         memcpy(font_ram[i], &terminus16_glyph_bitmap[(i - 0x20) * 16], 16);
+
+    // Create vsync semaphore for graphics mode synchronization
+    s_vsync_sem = xSemaphoreCreateBinary();
 
     // RGB panel configuration (board-specific via defines)
     esp_lcd_rgb_panel_config_t panel_config = {
@@ -430,7 +640,8 @@ void my_display_init(void)
     ESP_ERROR_CHECK(esp_lcd_new_rgb_panel(&panel_config, &panel_handle));
 
     esp_lcd_rgb_panel_event_callbacks_t cbs = {
-        .on_bounce_empty = on_bounce_empty
+        .on_bounce_empty = on_bounce_empty,
+        .on_vsync = on_vsync,
     };
     ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(panel_handle, &cbs, NULL));
     ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
@@ -450,8 +661,6 @@ void my_display_set_buffer(vterm_cell_t *cells)
 
 // Snapshot the live vterm buffer into the render buffer.
 // Called by the console layer after each write() completes.
-// The memcpy is fast (~6KB for 100x30 cells) and atomic enough
-// for the display ISR since it reads 32 bits at a time.
 void my_display_snapshot(void)
 {
     if (s_display_buffer && s_render_buffer) {
@@ -471,4 +680,189 @@ void my_display_set_cursor(int col, int row)
 {
     s_cursor_col = col;
     s_cursor_row = row;
+}
+
+void my_display_set_callbacks(const my_display_callbacks_t *cb)
+{
+    s_callbacks = cb;
+}
+
+// ============================================================================
+// Screen Mode API
+// ============================================================================
+
+my_screen_mode_t my_display_get_mode(void)
+{
+    return s_screen_mode;
+}
+
+int my_display_set_mode(my_screen_mode_t mode)
+{
+    if (mode == s_screen_mode) {
+        return 0;  // Already in this mode
+    }
+
+    if (mode == MY_SM_VGA13H) {
+        // Notify console to save text state and redirect output
+        if (s_callbacks && s_callbacks->enter_graphics) {
+            if (s_callbacks->enter_graphics() != 0) return -1;
+        }
+
+        // Switch to graphics mode
+        if (allocate_graphics_framebuffer(mode) != 0) {
+            // Rollback
+            if (s_callbacks && s_callbacks->exit_graphics)
+                s_callbacks->exit_graphics();
+            return -1;
+        }
+        s_screen_mode = mode;
+        s_display_buffer = NULL;  // Disable text buffer pointer
+        ESP_LOGI(TAG, "Switched to VGA13H mode (320x200, 2x upscale to 640x400 centered on 800x480)");
+    }
+    else if (mode == MY_SM_TEXT) {
+        // Switch back to text mode
+        s_screen_mode = MY_SM_TEXT;
+        free_graphics_framebuffer();
+
+        // Notify console to restore text state and routing
+        if (s_callbacks && s_callbacks->exit_graphics)
+            s_callbacks->exit_graphics();
+
+        // Re-link display buffer from vterm
+        if (s_callbacks && s_callbacks->get_text_buffer)
+            s_display_buffer = s_callbacks->get_text_buffer();
+
+        // Flush stale input accumulated during graphics mode
+        if (s_callbacks && s_callbacks->flush_input)
+            s_callbacks->flush_input();
+
+        ESP_LOGI(TAG, "Switched to text mode");
+    }
+    else {
+        ESP_LOGE(TAG, "Unknown screen mode: %d", mode);
+        return -1;
+    }
+
+    return 0;
+}
+
+uint8_t *my_display_get_framebuffer(void)
+{
+    return s_graphics_framebuffer;
+}
+
+int my_display_get_fb_width(void)
+{
+    return s_gfx_width;
+}
+
+int my_display_get_fb_height(void)
+{
+    return s_gfx_height;
+}
+
+// ============================================================================
+// VGA Palette API
+// ============================================================================
+
+void my_display_set_vga_palette(const uint16_t palette[256])
+{
+    memcpy(s_vga_palette, palette, sizeof(s_vga_palette));
+}
+
+void my_display_set_vga_palette_entry(int index, uint16_t rgb565)
+{
+    if (index >= 0 && index < 256) {
+        s_vga_palette[index] = rgb565;
+    }
+}
+
+uint16_t my_display_get_vga_palette_entry(int index)
+{
+    if (index >= 0 && index < 256) {
+        return s_vga_palette[index];
+    }
+    return 0;
+}
+
+// ============================================================================
+// VSYNC Synchronization
+// ============================================================================
+
+void my_display_wait_vsync(void)
+{
+    if (s_screen_mode != MY_SM_VGA13H || !s_vsync_sem) return;
+    s_waiting_for_vsync = true;
+    xSemaphoreTake(s_vsync_sem, pdMS_TO_TICKS(100));  // Timeout ~2 frames
+}
+
+// ============================================================================
+// Graphics Primitives
+// ============================================================================
+
+void my_gfx_clear(uint8_t color)
+{
+    if (!s_graphics_framebuffer || s_gfx_width == 0) return;
+    memset(s_graphics_framebuffer, color, s_gfx_width * s_gfx_height);
+}
+
+void my_gfx_pixel(int x, int y, uint8_t color)
+{
+    if (!s_graphics_framebuffer) return;
+    if (x < 0 || x >= s_gfx_width || y < 0 || y >= s_gfx_height) return;
+    s_graphics_framebuffer[y * s_gfx_width + x] = color;
+}
+
+void my_gfx_hline(int x, int y, int len, uint8_t color)
+{
+    if (!s_graphics_framebuffer) return;
+    if (y < 0 || y >= s_gfx_height) return;
+    if (x < 0) { len += x; x = 0; }
+    if (x + len > s_gfx_width) len = s_gfx_width - x;
+    if (len <= 0) return;
+    memset(&s_graphics_framebuffer[y * s_gfx_width + x], color, len);
+}
+
+void my_gfx_vline(int x, int y, int len, uint8_t color)
+{
+    if (!s_graphics_framebuffer) return;
+    if (x < 0 || x >= s_gfx_width) return;
+    if (y < 0) { len += y; y = 0; }
+    if (y + len > s_gfx_height) len = s_gfx_height - y;
+    if (len <= 0) return;
+    uint8_t *p = &s_graphics_framebuffer[y * s_gfx_width + x];
+    for (int i = 0; i < len; i++) {
+        *p = color;
+        p += s_gfx_width;
+    }
+}
+
+void my_gfx_rect(int x, int y, int rw, int rh, uint8_t color)
+{
+    if (rw <= 0 || rh <= 0) return;
+    // Top and bottom edges
+    my_gfx_hline(x, y, rw, color);
+    my_gfx_hline(x, y + rh - 1, rw, color);
+    // Left and right edges (skip corners already drawn)
+    if (rh > 2) {
+        my_gfx_vline(x, y + 1, rh - 2, color);
+        my_gfx_vline(x + rw - 1, y + 1, rh - 2, color);
+    }
+}
+
+void my_gfx_rectfill(int x, int y, int rw, int rh, uint8_t color)
+{
+    if (!s_graphics_framebuffer) return;
+    // Clip
+    if (x < 0) { rw += x; x = 0; }
+    if (y < 0) { rh += y; y = 0; }
+    if (x + rw > s_gfx_width) rw = s_gfx_width - x;
+    if (y + rh > s_gfx_height) rh = s_gfx_height - y;
+    if (rw <= 0 || rh <= 0) return;
+
+    uint8_t *p = &s_graphics_framebuffer[y * s_gfx_width + x];
+    for (int row = 0; row < rh; row++) {
+        memset(p, color, rw);
+        p += s_gfx_width;
+    }
 }

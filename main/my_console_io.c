@@ -355,19 +355,51 @@ static void probe_serial_connection(void)
 
 // --- Display component callbacks ---
 // These bridge the display component back to vterm + console I/O
-static void my_console_enter_graphics_mode_internal(void)
+
+static int cb_enter_graphics(void)
 {
     s_saved_output_mode = s_output_mode;
     s_output_mode = CONSOLE_OUT_GFX;
+    return 0;
 }
 
-static void my_console_exit_graphics_mode_internal(void)
+static void cb_exit_graphics(void)
 {
     s_output_mode = s_saved_output_mode;
 
     int col, row, visible;
     vterm_get_cursor(vterm_get_active(), &col, &row, &visible);
     my_display_set_cursor(visible ? col : -1, row);
+}
+
+static vterm_cell_t *cb_get_text_buffer(void)
+{
+    return vterm_get_direct_buffer();
+}
+
+static void cb_flush_input(void)
+{
+    // Drain any stale input accumulated during graphics mode
+    int active = vterm_get_active();
+    while (vterm_getchar(active, 0) >= 0) { /* discard */ }
+}
+
+static const my_display_callbacks_t s_display_callbacks = {
+    .enter_graphics = cb_enter_graphics,
+    .exit_graphics  = cb_exit_graphics,
+    .get_text_buffer = cb_get_text_buffer,
+    .flush_input    = cb_flush_input,
+};
+
+// Legacy wrappers (kept for backward compatibility)
+static void my_console_enter_graphics_mode_internal(void)
+{
+    cb_enter_graphics();
+}
+
+static void my_console_exit_graphics_mode_internal(void)
+{
+    cb_exit_graphics();
 }
 
 esp_err_t my_console_init(void)
@@ -381,6 +413,9 @@ esp_err_t my_console_init(void)
     if (buf) {
         my_display_set_buffer(buf);
     }
+
+    // Register display callbacks for graphics mode enter/exit
+    my_display_set_callbacks(&s_display_callbacks);
 
     // Initialize cursor position for active VT
     int col, row, visible;
