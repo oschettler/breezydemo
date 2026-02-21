@@ -8,7 +8,7 @@ PORT     ?= /dev/ttyUSB0
 # Source ESP-IDF environment before every idf.py invocation
 IDF := . $(IDF_PATH)/export.sh 2>/dev/null &&
 
-.PHONY: build flash monitor clean fullclean menuconfig
+.PHONY: build flash monitor clean fullclean menuconfig patch
 
 build:
 	$(IDF) idf.py build
@@ -30,3 +30,12 @@ fullclean:
 
 menuconfig:
 	$(IDF) idf.py menuconfig
+
+# Apply local patches to managed components.
+# Patches live in patches/ and use git-style a/b prefixes (-p1).
+# --forward skips already-applied patches instead of failing.
+patch:
+	@for p in patches/*.patch; do \
+		echo "Applying $$p ..."; \
+		patch -p1 --forward < "$$p" || true; \
+	done

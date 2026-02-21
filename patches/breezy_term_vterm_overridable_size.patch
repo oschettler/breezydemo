@@ -1,0 +1,15 @@
+--- a/managed_components/valdanylchuk__breezy_term/include/vterm.h
++++ b/managed_components/valdanylchuk__breezy_term/include/vterm.h
+@@ -11,8 +11,12 @@
+ #define VTERM_COUNT     1   // Single VT for systems without PSRAM
+ #endif
+ 
++#ifndef VTERM_COLS
+ #define VTERM_COLS      128
++#endif
++#ifndef VTERM_ROWS
+ #define VTERM_ROWS      37
++#endif
+ 
+ #define VTERM_BLACK     0
+ #define VTERM_RED       1
