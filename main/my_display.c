@@ -1,7 +1,12 @@
 /*
-* my_display.c - Tuned Text Renderer (Zero-Copy)
+* my_display.c - Tuned Text Renderer (Double-Buffered)
 *
-* Reads directly from interleaved vterm_cell_t buffer (IRAM).
+* Uses a render snapshot buffer to prevent tearing.
+* The vterm writes to its live IRAM buffer; after each write() call,
+* the console layer snapshots it into a separate render buffer.
+* The display's bounce-buffer callback reads only from the snapshot,
+* ensuring it never sees a partially-updated frame.
+*
 * Optimized for 32-bit reads with 2-byte aligned cells.
 * Uses vterm's configurable 16-color palette.
 *
@@ -19,6 +24,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
 #include "driver/ledc.h"
+#include "esp_heap_caps.h"
 #include <string.h>
 
 static const char *TAG = "display";
@@ -130,8 +136,12 @@ static const char *TAG = "display";
 #define BACKLIGHT_LEDC_CH   LEDC_CHANNEL_0
 #define BACKLIGHT_LEDC_TIMER LEDC_TIMER_0
 
-// Pointer to external buffer (managed by vterm)
+// Pointer to external buffer (managed by vterm) - the "live" buffer
 static vterm_cell_t *s_display_buffer = NULL;
+
+// Render snapshot buffer - display reads ONLY from this copy
+// Allocated in IRAM for fast ISR access, updated by my_display_snapshot()
+static vterm_cell_t *s_render_buffer = NULL;
 
 static esp_lcd_panel_handle_t panel_handle = NULL;
 
@@ -225,11 +235,13 @@ static IRAM_ATTR bool on_bounce_empty(esp_lcd_panel_handle_t panel, void *buf,
     // Clear to black - also serves as fallback if vterm isn't ready yet
     memset(buf, 0, len_bytes);
 
-    if (!s_display_buffer) return false;
+    // Read from the render snapshot buffer (not the live vterm buffer)
+    // This prevents tearing when vterm is being updated mid-frame
+    if (!s_render_buffer) return false;
 
     int y_start = pos_px / SCREEN_WIDTH;
     int num_lines = (len_bytes / 2) / SCREEN_WIDTH;
-    const vterm_cell_t *src_buf = s_display_buffer;
+    const vterm_cell_t *src_buf = s_render_buffer;
 
     // Frame counter for cursor blink (increment at start of each frame)
     if (y_start == 0) s_frame_count++;
@@ -325,6 +337,23 @@ void my_display_init(void)
         (void *)my_display_set_brightness,
     };
     (void)exports; // suppress unused warning
+
+    // Allocate render snapshot buffer in internal RAM (for fast ISR reads)
+    size_t buf_size = TEXT_ROWS * TEXT_COLS * sizeof(vterm_cell_t);
+    s_render_buffer = (vterm_cell_t *)heap_caps_malloc(buf_size,
+                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!s_render_buffer) {
+        ESP_LOGE(TAG, "Failed to allocate render buffer (%d bytes)", (int)buf_size);
+    } else {
+        // Clear to spaces with default attribute
+        uint16_t fill = (VTERM_DEFAULT_ATTR << 8) | ' ';
+        uint32_t fill32 = (fill << 16) | fill;
+        uint32_t *p = (uint32_t *)s_render_buffer;
+        for (size_t i = 0; i < buf_size / 4; i++) {
+            p[i] = fill32;
+        }
+        ESP_LOGI(TAG, "Render snapshot buffer allocated (%d bytes)", (int)buf_size);
+    }
     
     // Initialize backlight first (so display is visible during init)
     backlight_init();
@@ -413,6 +442,22 @@ void my_display_init(void)
 void my_display_set_buffer(vterm_cell_t *cells)
 {
     s_display_buffer = cells;
+    // Do initial snapshot so display has content immediately
+    if (cells && s_render_buffer) {
+        memcpy(s_render_buffer, cells, TEXT_ROWS * TEXT_COLS * sizeof(vterm_cell_t));
+    }
+}
+
+// Snapshot the live vterm buffer into the render buffer.
+// Called by the console layer after each write() completes.
+// The memcpy is fast (~6KB for 100x30 cells) and atomic enough
+// for the display ISR since it reads 32 bits at a time.
+void my_display_snapshot(void)
+{
+    if (s_display_buffer && s_render_buffer) {
+        memcpy(s_render_buffer, s_display_buffer,
+               TEXT_ROWS * TEXT_COLS * sizeof(vterm_cell_t));
+    }
 }
 
 // Rebuild ATTR_LUT when palette changes (call after vterm_set_palette*)

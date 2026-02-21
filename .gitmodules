@@ -1,0 +1,3 @@
+[submodule "extern/breezyapps"]
+	path = extern/breezyapps
+	url = https://github.com/valdanylchuk/breezyapps.git

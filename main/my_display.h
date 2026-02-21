@@ -16,5 +16,10 @@ void my_display_refresh_palette(void);
 // Pass col=-1 or row=-1 to hide cursor
 void my_display_set_cursor(int col, int row);
 
+// Snapshot the live vterm buffer into the display's render buffer.
+// Call after each write() to ensure the display shows a consistent frame.
+// This prevents tearing when full-screen apps redraw rapidly.
+void my_display_snapshot(void);
+
 // Backlight brightness control (0-255)
 void my_display_set_brightness(uint8_t brightness);

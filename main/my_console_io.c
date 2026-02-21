@@ -122,6 +122,11 @@ static ssize_t my_console_write(int fd, const void *data, size_t size)
         int col, row, visible;
         vterm_get_cursor(active, &col, &row, &visible);
         my_display_set_cursor(visible ? col : -1, row);
+
+        // Snapshot the vterm buffer for the display to render.
+        // This ensures the display always sees a complete, consistent frame
+        // rather than a partially-updated buffer (which causes flickering).
+        my_display_snapshot();
     }
 
     // Write to Serial if enabled and connected
