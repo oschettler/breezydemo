@@ -36,4 +36,8 @@ CONFIG_FATFS_USE_LABEL=y
 CONFIG_LWIP_DHCP_OPTIONS_LEN=69
 CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=4
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+# Free large TLS buffers between connections so the second HTTPS connection
+# (GitHub asset download redirects to an S3 host) can be established with the
+# limited internal heap left after BT/WiFi/LCD are running.
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 CONFIG_ELF_LOADER_CUSTOMER_SYMBOLS=y

@@ -59,6 +59,7 @@ extern int elf_get_cycle_count;
 extern int vTaskDelayUntil;
 extern int xTaskGetTickCount;
 extern int rgb_display_refresh_palette;
+extern int my_display_refresh_palette;
 extern int vterm_set_palette;
 extern int vterm_get_palette;
 extern int srand;
@@ -1811,6 +1812,7 @@ const struct esp_elfsym g_customer_elfsyms[] = {
     ESP_ELFSYM_EXPORT(vTaskDelayUntil),
     ESP_ELFSYM_EXPORT(xTaskGetTickCount),
     ESP_ELFSYM_EXPORT(rgb_display_refresh_palette),
+    ESP_ELFSYM_EXPORT(my_display_refresh_palette),
     ESP_ELFSYM_EXPORT(vterm_set_palette),
     ESP_ELFSYM_EXPORT(vterm_get_palette),
     ESP_ELFSYM_EXPORT(srand),

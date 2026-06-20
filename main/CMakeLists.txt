@@ -34,6 +34,9 @@ idf_component_register(
         spi_flash
         driver
         fatfs
+        sdmmc
+        esp_driver_sdspi
+        esp_driver_spi
         esp_lcd
         breezybox
         breezy_bt

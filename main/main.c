@@ -5,6 +5,10 @@
 #include "esp_console.h"
 #include "nvs_flash.h"
 #include "host/ble_store.h"
+#include "esp_vfs_fat.h"
+#include "sdmmc_cmd.h"
+#include "driver/sdspi_host.h"
+#include "driver/spi_common.h"
 
 #include "breezybox.h"
 #include "rgb_display.h"
@@ -12,22 +16,38 @@
 #include "bt_keyboard.h"
 #include "vterm.h"
 
+// microSD card (SD-SPI mode) - Sunton ESP32-8048S070C pinout
+#define SD_MOUNT_POINT  "/sdcard"
+#define SD_PIN_MOSI     11
+#define SD_PIN_MISO     13
+#define SD_PIN_CLK      12
+#define SD_PIN_CS       10
+
 // Board-specific serial interface includes
-#if defined(BOARD_ESP32_8048S043C)
-// ESP32-8048S043C uses CH340 USB-to-Serial chip connected to UART0
+// Both Sunton boards (ESP32-8048S070C and ESP32-8048S043C) expose only a
+// CH340 USB-to-Serial chip wired to UART0 over their USB-C port; they do NOT
+// expose the ESP32-S3 native USB. So UART0 is the default console.
+// Define BOARD_USE_USB_JTAG to use the native USB-Serial-JTAG instead.
+#if defined(BOARD_USE_USB_JTAG)
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#else
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
 #define SERIAL_UART_NUM UART_NUM_0
 #define SERIAL_TX_PIN   43
 #define SERIAL_RX_PIN   44
 #define SERIAL_BAUD     115200
-#else
-// ESP32-8048S070C uses native USB Serial JTAG
-#include "driver/usb_serial_jtag.h"
-#include "driver/usb_serial_jtag_vfs.h"
 #endif
 
 static const char *TAG = "main";
+
+// Compatibility alias for ELF apps (e.g. plasma) built against the old
+// my_display API. Forwards to the current rgb_display component.
+void my_display_refresh_palette(void)
+{
+    rgb_display_refresh_palette();
+}
 
 // BreezyBox command to scan for BT
 int cmd_btscan(int argc, char **argv) {
@@ -158,9 +178,54 @@ static int cmd_brightness(int argc, char **argv)
     int val = atoi(argv[1]);
     if (val < 0) val = 0;
     if (val > 255) val = 255;
-    my_display_set_brightness((uint8_t)val);
+    rgb_display_set_brightness((uint8_t)val);
     printf("Brightness set to %d\n", val);
     return 0;
+}
+
+// Mount the microSD card (SD-SPI) at /sdcard. Best-effort: logs a warning if
+// no card is present so boot continues normally.
+static void sdcard_init(void)
+{
+    esp_err_t ret;
+
+    spi_bus_config_t bus_cfg = {
+        .mosi_io_num = SD_PIN_MOSI,
+        .miso_io_num = SD_PIN_MISO,
+        .sclk_io_num = SD_PIN_CLK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = 4000,
+    };
+    ret = spi_bus_initialize(SPI2_HOST, &bus_cfg, SDSPI_DEFAULT_DMA);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "SD: failed to init SPI bus (%s)", esp_err_to_name(ret));
+        return;
+    }
+
+    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    host.slot = SPI2_HOST;
+
+    sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
+    slot_config.gpio_cs = SD_PIN_CS;
+    slot_config.host_id = SPI2_HOST;
+
+    esp_vfs_fat_sdmmc_mount_config_t mount_config = {
+        .format_if_mount_failed = false,
+        .max_files = 5,
+        .allocation_unit_size = 16 * 1024,
+    };
+
+    sdmmc_card_t *card = NULL;
+    ret = esp_vfs_fat_sdspi_mount(SD_MOUNT_POINT, &host, &slot_config,
+                                  &mount_config, &card);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "SD: no card mounted at %s (%s)",
+                 SD_MOUNT_POINT, esp_err_to_name(ret));
+        return;
+    }
+    ESP_LOGI(TAG, "SD card mounted at %s", SD_MOUNT_POINT);
+    sdmmc_card_print_info(stdout, card);
 }
 
 // Main loop - keeps task alive while DMA renders display
@@ -176,8 +241,16 @@ static void main_loop(void)
 void app_main(void)
 {
     // Initialize board-specific serial interface
-#if defined(BOARD_ESP32_8048S043C)
-    // ESP32-8048S043C: Use UART0 connected to CH340 USB-to-Serial chip
+#if defined(BOARD_USE_USB_JTAG)
+    // Native USB Serial JTAG (only if the board exposes the S3 native USB)
+    usb_serial_jtag_driver_config_t usb_config = {
+        .tx_buffer_size = 256,
+        .rx_buffer_size = 256,
+    };
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_config));
+    usb_serial_jtag_vfs_use_driver();
+#else
+    // Default: UART0 connected to the CH340 USB-to-Serial chip (both Sunton boards)
     uart_config_t uart_config = {
         .baud_rate = SERIAL_BAUD,
         .data_bits = UART_DATA_8_BITS,
@@ -192,14 +265,6 @@ void app_main(void)
                                   UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     // Use UART for VFS (stdin/stdout)
     uart_vfs_dev_use_driver(SERIAL_UART_NUM);
-#else
-    // ESP32-8048S070C: Use native USB Serial JTAG
-    usb_serial_jtag_driver_config_t usb_config = {
-        .tx_buffer_size = 256,
-        .rx_buffer_size = 256,
-    };
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_config));
-    usb_serial_jtag_vfs_use_driver();
 #endif
 
     printf("\n--- Boot sequence complete. Starting ESP32-DOS ---\n");
@@ -213,6 +278,9 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_erase());
         ESP_ERROR_CHECK(nvs_flash_init());
     }
+
+    // Mount microSD card if present (best-effort)
+    sdcard_init();
 
     // Initialize VTerm & Console (also links vterm buffer to display)
     if (my_console_init() != ESP_OK) {

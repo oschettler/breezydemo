@@ -26,19 +26,17 @@
 #include <unistd.h>
 
 // Board-specific serial interface
-#if defined(BOARD_ESP32_8048S043C)
-// ESP32-8048S043C uses CH340 USB-to-Serial chip connected to UART0
-#include "driver/uart.h"
-#define SERIAL_UART_NUM UART_NUM_0
-
-// Try without CRLF conversion - modern terminals should handle LF-only
-#define serial_write_bytes(data, len, timeout) uart_write_bytes(SERIAL_UART_NUM, data, len)
-#define serial_read_bytes(data, len, timeout)  uart_read_bytes(SERIAL_UART_NUM, data, len, timeout)
-#else
-// ESP32-8048S070C uses native USB Serial JTAG
+// Default: CH340 USB-to-Serial chip wired to UART0 (both Sunton boards).
+// Define BOARD_USE_USB_JTAG to use the native USB-Serial-JTAG instead.
+#if defined(BOARD_USE_USB_JTAG)
 #include "driver/usb_serial_jtag.h"
 #define serial_write_bytes(data, len, timeout) usb_serial_jtag_write_bytes(data, len, timeout)
 #define serial_read_bytes(data, len, timeout)  usb_serial_jtag_read_bytes(data, len, timeout)
+#else
+#include "driver/uart.h"
+#define SERIAL_UART_NUM UART_NUM_0
+#define serial_write_bytes(data, len, timeout) uart_write_bytes(SERIAL_UART_NUM, data, len)
+#define serial_read_bytes(data, len, timeout)  uart_read_bytes(SERIAL_UART_NUM, data, len, timeout)
 #endif
 
 #define CONSOLE_DEV_PATH "/dev/breezy"
@@ -108,7 +106,7 @@ static ssize_t my_console_write(int fd, const void *data, size_t size)
     // In graphics mode, skip vterm entirely - output goes to USB only
     if (s_output_mode == CONSOLE_OUT_GFX) {
         if (s_usb_connected) {
-            usb_serial_jtag_write_bytes(data, size, pdMS_TO_TICKS(1));
+            serial_write_bytes(data, size, pdMS_TO_TICKS(1));
         }
         return size;
     }
@@ -130,13 +128,11 @@ static ssize_t my_console_write(int fd, const void *data, size_t size)
         // Sync cursor position for display
         int col, row, visible;
         vterm_get_cursor(active, &col, &row, &visible);
-        my_display_set_cursor(visible ? col : -1, row);
-
-        // Snapshot the vterm buffer for the display to render.
-        // This ensures the display always sees a complete, consistent frame
-        // rather than a partially-updated buffer (which causes flickering).
-        my_display_snapshot();
         rgb_display_set_cursor(visible ? col : -1, row);
+
+        // Snapshot the vterm buffer so the display renders a consistent,
+        // fully-updated frame (prevents tearing/flicker during rapid redraws).
+        rgb_display_snapshot();
     }
 
     // Write to Serial if enabled and connected
@@ -334,11 +330,7 @@ static int serial_log_vprintf(const char *fmt, va_list args)
 // Probe serial connectivity by attempting a small write
 static void probe_serial_connection(void)
 {
-#if defined(BOARD_ESP32_8048S043C)
-    // UART is always "connected" - CH340 chip handles USB
-    s_usb_connected = 1;
-    s_usb_fail_count = 0;
-#else
+#if defined(BOARD_USE_USB_JTAG)
     // USB Serial JTAG: Try to write a single byte with very short timeout
     // If it fails, USB is likely not connected
     char probe = '\0';  // Null byte won't affect anything
@@ -351,6 +343,10 @@ static void probe_serial_connection(void)
         s_usb_connected = 1;
         s_usb_fail_count = 0;
     }
+#else
+    // UART is always "connected" - CH340 chip handles USB
+    s_usb_connected = 1;
+    s_usb_fail_count = 0;
 #endif
 }
 
